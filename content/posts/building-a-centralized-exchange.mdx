@@ -1,16 +1,22 @@
 ---
-title: "What Building an Exchange Taught Me About Everything Else"
-excerpt: "TypeScript 7's compiler just got ported to Go, and it's up to 10x faster. Here's why Go beat Rust, and what it means for the rest of JS tooling."
+title: "I Built a Centralized Exchange - Here's What Actually Broke"
+excerpt: "Building Exchange-Lab, a centralized exchange platform with an in-house order book and matching engine, took far more than writing the engine. Here's what actually broke across Redis, TimescaleDB, WebSockets, Docker, and production deployment."
 author: "Vivek"
 image: "/blog/xchg.svg"
-date: "2026-06-30"
-slug: "typescript-isnt-written-in-typescript-anymore"
-tags: ["TypeScript", "System Design", "Performance", "PostgreSQL", "WebSocket"]
+date: "2026-07-22"
+slug: "building-a-centralized-exchange"
+tags:
+  [
+    "System Design",
+    "Backend Engineering",
+    "Matching Engine",
+    "Redis",
+    "TimescaleDB",
+    "WebSockets",
+  ]
 ---
 
-# What Building an Exchange Taught Me About Everything Else
-
-**TL;DR:** I set out to build a crypto exchange simulator expecting the matching engine to be the hard part. It wasn't — the real engineering effort went into service boundaries, an event-driven Redis layer, a mid-project database migration to TimescaleDB, and getting the whole thing production-ready on a VM. This is the roadblock-by-roadblock account of what actually broke, why, and what I changed as a result.
+**TL;DR:** I set out to build Exchange-Lab, a centralized exchange platform with an in-house order book and matching engine, to learn how exchanges really work — expecting the matching engine to be the hard part. It wasn't — the real engineering effort went into service boundaries, an event-driven Redis layer, a mid-project database migration to TimescaleDB, and getting the whole thing production-ready on a VM. This is the roadblock-by-roadblock account of what actually broke, why, and what I changed as a result.
 
 ---
 
@@ -20,13 +26,15 @@ What actually happened was a four-to-five-month project. The matching engine tur
 
 This is that story, in the order I actually hit it.
 
-## 1. Realizing "exchange" isn't a CRUD app
+## 1. Realizing a centralized exchange isn't a CRUD app
 
-The first wall I hit wasn't code, it was architecture. A real exchange isn't a request-response app with a database behind it. Matching has to happen fast, settlement has to be safe, and market data has to reach many connections without falling behind.
+The first wall I hit wasn't code, it was architecture. A centralized exchange platform isn't a request-response app with a database behind it. The platform itself custodies user funds, maintains an in-house order book, matches orders, settles balances, and streams market data to many connections without falling behind.
 
 That meant deciding, from scratch, questions I hadn't had to answer before. Monolith, or split into services? How does the API even talk to the matching engine — direct function call, or something looser? How do you keep the engine's in-memory order book from becoming something every other service pokes at directly? Who owns the order book, and where do trades actually get written down?
 
 I went back and forth on this more than once. What I landed on: the API, matching engine, WebSocket server, and ledger worker as separate processes, talking only through Redis. No service calls another service directly.
+
+![Exchange-Lab architecture](/projects/xchg-architecture.svg)
 
 It's a decision that paid for itself later. But figuring out that this was the right shape took longer than writing any of the individual services.
 
@@ -40,7 +48,9 @@ Getting price-time priority right meant keeping bids sorted descending and asks 
 
 ### Bugs that made me feel briefly unqualified for my own project
 
-A few bugs here were humbling. **Balance settlement bugs** — the logic that actually deducts and credits wallets during a fill had edge cases that could leave balances wrong. **BigInt JSON serialization** — trade IDs and precise financial amounts as `BigInt` don't serialize through `JSON.stringify` by default, which bites anyone doing finance-adjacent work in JavaScript sooner or later. **Floating-point issues** — anything involving prices and quantities needs to avoid floating-point arithmetic wherever precision matters, which meant rethinking how amounts were represented entirely.
+A few bugs here were humbling. **Balance settlement bugs** — the logic that actually deducts and credits custodial wallets during a fill had edge cases that could leave balances wrong. Settlement ran through a dedicated ledger worker using ACID transactions with row-level locking so concurrent fills couldn't double-spend a balance. **BigInt JSON serialization** — trade IDs and precise financial amounts as `BigInt` don't serialize through `JSON.stringify` by default, which bites anyone doing finance-adjacent work in JavaScript sooner or later. **Floating-point issues** — anything involving prices and quantities needs to avoid floating-point arithmetic wherever precision matters, which meant rethinking how amounts were represented entirely.
+
+Orders also needed sortable, collision-free IDs across the whole pipeline, so I wrote a custom Snowflake ID generator. It made tracing an order from the API queue through the matching engine and into the ledger much easier.
 
 ## 3. Making Redis the nervous system of the whole system
 
