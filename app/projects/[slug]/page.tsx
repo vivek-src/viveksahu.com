@@ -5,6 +5,7 @@ import ProjectMDXLayout from "@/components/ProjectPageLayout";
 import { getMDXComponents } from "@/mdx-components";
 import fs from "fs";
 import path from "path";
+import remarkGfm from "remark-gfm";
 
 //@ts-ignore
 const customComponents = getMDXComponents({});
@@ -71,7 +72,15 @@ export default async function ProjectPage({ params }: ProjectPageProps) {
         githubLink: p.frontmatter.githubLink,
       }))}>
       <div className="mdx-content">
-        <MDXRemote source={project.content} components={customComponents} />
+        <MDXRemote
+          source={project.content}
+          components={customComponents}
+          options={{
+            mdxOptions: {
+              remarkPlugins: [remarkGfm],
+            },
+          }}
+        />
       </div>
     </ProjectMDXLayout>
   );

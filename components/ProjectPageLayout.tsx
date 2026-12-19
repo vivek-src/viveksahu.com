@@ -195,6 +195,12 @@ export default function ProjectMDXLayout({
               prose-pre:bg-white/[0.03] prose-pre:border prose-pre:border-white/10 prose-pre:rounded-xl
               prose-blockquote:border-l-2 prose-blockquote:border-emerald-500/40 prose-blockquote:not-italic prose-blockquote:text-white/50
               prose-img:rounded-xl prose-img:border prose-img:border-white/10
+              prose-table:w-full prose-table:my-8 prose-table:text-sm
+              prose-table:border-separate prose-table:border-spacing-0 prose-table:border prose-table:border-white/10 prose-table:rounded-xl prose-table:overflow-hidden
+              prose-th:bg-white/[0.04] prose-th:p-3.5 prose-th:font-medium prose-th:text-white/90 prose-th:border-b prose-th:border-white/10
+              prose-td:p-3.5 prose-td:text-white/75 prose-td:border-b prose-td:border-white/[0.06]
+              [&_tr:last-child_td]:border-b-0
+              [&_table]:block [&_table]:overflow-x-auto sm:[&_table]:table
               prose-hr:border-white/10
               prose-strong:text-white/95
               prose-li:text-white/75

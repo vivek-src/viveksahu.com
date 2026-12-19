@@ -1,6 +1,6 @@
 ---
 title: "Exchange-lab."
-description: "A centralized exchange (CEX) simulator — custodial order matching, an in-memory matching engine, event-driven settlement over Redis, live WebSocket market data, and TradingView-style charting."
+description: "A centralized exchange (CEX) simulator — custodial order matching, an in-memory matching engine benchmarked at over 1M orders/sec, event-driven settlement over Redis, live WebSocket market data, and TradingView-style charting."
 date: "2026-07-22"
 image: "/projects/xchg-lab.webp"
 techStack:
@@ -11,6 +11,7 @@ techStack:
     "Express",
     "Redis",
     "TimescaleDB",
+    "Prisma",
     "Docker",
     "Nginx",
   ]
@@ -23,43 +24,83 @@ credentials:
 
 ## Overview
 
-I already understood, conceptually, how a centralized exchange (CEX) keeps order matching fast while keeping custodial balances consistent under concurrent load. This project was about actually building that.
+I wanted to understand how a centralized exchange keeps order matching fast while keeping custodial account balances consistent under concurrent load. Reading about it isn't the same as building it, so I built **Exchange-Lab**.
 
-Exchange-lab is a full-stack centralized exchange: user funds and orders are held and matched by the platform itself, through a custom in-memory matching engine, event-driven settlement over Redis, live market data over WebSockets, and TradingView-style charting — running as decoupled microservices behind Nginx. Unlike a DEX, there's no on-chain settlement or smart contract involved — matching and custody both happen server-side, the same model real exchanges like Binance or Coinbase use internally.
+Exchange-Lab is a full-stack centralized exchange platform: the platform holds user funds and matches orders server-side through a custom in-memory matching engine, event-driven settlement over Redis, live WebSocket market data, and TradingView-style candlestick charting — running as decoupled microservices behind Nginx. There's no on-chain settlement or smart contract involved; it follows the same custodial model centralized exchanges use internally, independent of the underlying asset class (demo markets include **RIL/INR**, **TATA/INR**, and **SOL/INR**).
 
 ## The core problem
 
-The matching engine runs entirely in memory for speed, which means PostgreSQL — the system of record for every user's custodial balance — is always a step behind what the engine just decided. Handled carelessly, that gap causes double-spends or trades that silently vanish.
+The matching engine runs entirely in memory for speed, which means PostgreSQL — the system of record for every user's custodial balance — is always a step behind what the engine just decided. Handled carelessly, that gap leads to race conditions, double-spends, or trades that silently vanish.
 
-I solved it with row-level locking inside an ACID-compliant ledger worker, and an event-driven design where the API, matching engine, WebSocket server, and ledger worker only communicate through Redis — never directly with each other.
-
-## Highlights
-
-- Custom price-time priority matching engine, running fully in memory
-- Event-driven microservices — no direct service-to-service calls
-- ACID ledger worker with row-level locking for safe concurrent settlement
-- Custom Snowflake ID generation for sortable, collision-free order IDs
-- TimescaleDB-backed TradingView-style charting
-- Fully Dockerized, deployed behind Nginx on a Linux VM
+I solved it by keeping the services completely decoupled over Redis and isolating persistence inside a dedicated ledger worker using ACID transactions and row-level locking (`SELECT ... FOR UPDATE`).
 
 ## Architecture
 
-1. A client submits an order via the Next.js frontend
-2. The API (Express) pushes it onto a Redis queue, tagged with a Snowflake ID
-3. The matching engine pops it off the queue, validates it, and matches it against the in-memory order book
-4. The engine publishes the result over Redis Pub/Sub
-5. The API, WebSocket server, and ledger worker each react to that same event independently — resolving the request, broadcasting to clients, and persisting to Postgres, respectively
-   No service calls another directly — each one can be scaled, restarted, or replaced without touching the rest.
+![Exchange-Lab system architecture](/projects/xchg-architecture.svg)
+
+No service calls another service directly. Every cross-service interaction goes through **Redis** (a queue for order intake and Pub/Sub for event fan-out):
+
+1. A client submits an order from the **Next.js** frontend
+2. The **Express API** pushes the order onto a **Redis queue**, tagged with a custom 64-bit **Snowflake ID**
+3. The **Matching Engine** continuously pops orders off the queue, validates balances/assets, and matches them against the in-memory order book using price-time priority
+4. The engine publishes the result over **Redis Pub/Sub**
+5. Three independent subscribers react to that same event simultaneously:
+   - **API** (subscribed on that Snowflake ID) resolves the client's HTTP request
+   - **WebSocket server** broadcasts order book depth, trade tape, and ticker updates to connected browsers
+   - **Ledger worker** persists the trade and updates balances in **PostgreSQL** inside an ACID transaction with row-level locking
+6. A **TimescaleDB** worker syncs trade data into a kline-optimized hypertable powering live OHLCV candlestick charts
+
+Because the API, WebSocket server, and ledger worker subscribe independently, the ledger never blocks client-facing latency, and each service can be scaled, restarted, or replaced without touching the others. Authentication (NextAuth + bcrypt + JWT) writes user records directly to PostgreSQL, which the engine reads for balance and asset validation.
+
+## Performance & throughput
+
+The in-memory matching engine (`packages/engine`) is benchmarked in isolation — no HTTP, Redis, or database in the loop — using deterministic, seeded synthetic order streams (90% new orders / 10% cancels, prices distributed in a narrow band to force realistic matching density).
+
+![Matching engine benchmark — throughput decay vs. resting book depth](/projects/throughput-decay.png)
+
+| Orders | Throughput | p50 Latency | p99 Latency | Max Latency | Book-Depth Decay |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | **1,081,591 orders/s** | 0.7 µs | 1.9 µs | 6.7 µs | 0.55× |
+| 10,000 | **244,723 orders/s** | 3.7 µs | 10.2 µs | 275.9 µs | 0.11× |
+| 100,000 | **28,059 orders/s** | 35.3 µs | 78.8 µs | 727.5 µs | 0.06× |
+| 1,000,000 | **1,898 orders/s** | 466.3 µs | 2.16 ms | 19.44 ms | 0.03× |
+
+*Environment: Node.js v24.20.0 · Linux x64 · AMD Ryzen 7 7700X · 32 GB RAM (~2–7% run-to-run JIT/GC variance). [Read the full benchmark report](https://github.com/vivek-src/exchange-lab/blob/main/RESULTS.md).*
+
+- **Peak throughput:** Over **1.08M orders/sec** at 1,000 orders with sub-microsecond median latency (`0.7 µs` p50).
+- **Identified bottleneck:** `Orderbook.addOrder()` unconditionally re-sorts the entire resting book (`O(m log m)` per order), causing throughput to drop as resting book depth grows (~29× drop from start to finish in the 1M-order run).
+- **Planned fix:** Replace full-book array sorting with a `Map + Linked List` structure separating price levels from FIFO order queues — giving `O(1)` insertion at existing levels, `O(1)` head fill removal, and `O(1)` cancellation via an order-location index.
+
+## Correctness & testing
+
+Speed only matters if the book stays valid. The engine is backed by **83 passing Vitest tests** (636 ms) covering ID generation, matching logic, balance settlement, and randomized invariant/property checks:
+
+- Price-time priority ordering
+- No crossed book
+- Balance and quantity conservation
+- No duplicate fills across randomized order/cancel sequences (including a 1,000-order stress test)
+
+## Engineering highlights
+
+- **Custom Snowflake IDs** — chronologically sortable 64-bit `BigInt` IDs generated in under a millisecond without database round-trips
+- **Concurrency-safe settlement** — `SELECT ... FOR UPDATE` row-level locking inside PostgreSQL ACID transactions prevents double-spending under concurrent fills
+- **TimescaleDB continuous aggregates** — pre-aggregated OHLCV candles instead of scanning raw trades on every chart request
+- **Live WebSocket terminal** — order book depth, trade tape, 24H ticker, and candlestick charts synced from a single Redis event stream (no polling)
+- **Production deployment** — fully Dockerized monorepo (`npm workspaces`) behind Nginx on a self-managed Linux VM, handling TLS termination and WebSocket proxying with internal ports kept private
 
 ## Tech Stack
 
-Next.js, React, Tailwind CSS · Node.js, Express, TypeScript · Redis · PostgreSQL, TimescaleDB · Prisma · Docker, Nginx
+- **Frontend:** Next.js 16, React 19, Tailwind CSS v4, shadcn/ui, TradingView Lightweight Charts
+- **Backend:** Node.js, Express, TypeScript, Zod
+- **Messaging & Data:** Redis (queue + Pub/Sub), PostgreSQL, TimescaleDB, Prisma
+- **Auth & Infra:** NextAuth.js, bcrypt, JWT, Docker, Docker Compose, Nginx
 
 ## Try it
 
-Free virtual ₹50,000 balance, real order matching with realistic slippage — no signup required just to look around.
+The live demo gives you a free virtual ₹50,000 balance, real order matching with realistic slippage, and markets including **RIL/INR**, **TATA/INR**, and **SOL/INR** — no signup required just to look around.
 
-**Live demo:** [xchg.viveksahu.com](https://xchg.viveksahu.com)
-**Source:** [github.com/vivek-src/exchange-lab](https://github.com/vivek-src/exchange-lab)
+**Live demo:** [xchg.viveksahu.com](https://xchg.viveksahu.com)  
+**Source:** [github.com/vivek-src/exchange-lab](https://github.com/vivek-src/exchange-lab)  
+**Benchmarks:** [RESULTS.md](https://github.com/vivek-src/exchange-lab/blob/main/RESULTS.md)
 
-![Demo](/projects/xchg-grid.webp)
+![Exchange-Lab terminal grid](/projects/xchg-grid.webp)
